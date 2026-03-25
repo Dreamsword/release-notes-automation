@@ -1,0 +1,35 @@
+{
+  "releases": [
+    {
+      "version": "2026.03.18",
+      "date": "2026-03-18",
+      "categories": [
+        {
+          "icon": "\ud83d\ude80",
+          "title": "New Features",
+          "items": [
+            "You can now search for users by email address from the admin dashboard.",
+            "Added a \"What's New\" button so you can see recent platform updates at a glance."
+          ]
+        },
+        {
+          "icon": "\ud83d\udc1b",
+          "title": "Bug Fixes",
+          "items": [
+            "Fixed an issue where course progress wasn't displaying correctly after resuming a session.",
+            "Fixed navigation issues when using the browser back button from certain pages.",
+            "Resolved a display issue with pricing on mobile devices."
+          ]
+        },
+        {
+          "icon": "\ud83d\udd27",
+          "title": "Improvements",
+          "items": [
+            "Improved the group sharing experience with a cleaner public landing page.",
+            "Recent activity messages now show more accurate timestamps and descriptions."
+          ]
+        }
+      ]
+    }
+  ]
+}

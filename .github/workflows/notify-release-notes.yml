@@ -1,0 +1,40 @@
+name: Notify Release Notes
+
+# Fires when a production deploy is merged to main.
+# Path filters ensure only app-related deploys trigger release notes —
+# infrastructure changes (cluster configs, ingress, etc.) are ignored.
+#
+# Customise the paths below to match your deployment repo structure.
+on:
+  push:
+    branches: [main]
+    paths:
+      - "prod/app-*/**"
+
+jobs:
+  notify:
+    name: Trigger release notes generation
+    runs-on: ubuntu-latest
+    steps:
+      - name: Generate GitHub App token
+        id: token
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.APP_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          # The repo where generate-release-notes.yml lives
+          repositories: ${{ vars.ACTIONS_REPO }}
+
+      - name: Dispatch to release notes workflow
+        env:
+          GH_TOKEN: ${{ steps.token.outputs.token }}
+          ORG: ${{ vars.GITHUB_ORG }}
+          ACTIONS_REPO: ${{ vars.ACTIONS_REPO }}
+        run: |
+          gh api "repos/${ORG}/${ACTIONS_REPO}/dispatches" \
+            -f event_type=deployment-complete \
+            -f 'client_payload[trigger]=deploy' \
+            -f "client_payload[sha]=${{ github.sha }}" \
+            -f "client_payload[ref]=${{ github.ref_name }}"
+
+          echo "Dispatched deployment-complete event"

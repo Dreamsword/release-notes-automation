@@ -1,0 +1,472 @@
+name: Generate Release Notes
+
+on:
+  repository_dispatch:
+    types: [deployment-complete]
+  workflow_dispatch:
+    inputs:
+      skip_delay:
+        description: "Skip the 15-minute deployment settle delay"
+        type: boolean
+        default: false
+      since_date:
+        description: "Collect PRs merged after this date (YYYY-MM-DD). Leave empty to auto-detect from last release."
+        type: string
+        required: false
+
+concurrency:
+  group: release-notes
+  cancel-in-progress: true
+
+env:
+  REGION: ${{ vars.AWS_REGION }}
+  S3_BUCKET: ${{ vars.RELEASE_NOTES_BUCKET }}
+  S3_KEY: release-notes/release-notes.json
+  ORG: ${{ vars.GITHUB_ORG }}
+  # Space-separated list of repositories to scan for merged PRs
+  APP_REPOS: ${{ vars.APP_REPOS }}
+  # The branch that feature PRs target (e.g. "development" or "develop")
+  PR_BASE_BRANCH: ${{ vars.PR_BASE_BRANCH || 'development' }}
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  generate:
+    name: Collect & Generate Release Notes
+    runs-on: ubuntu-latest
+    steps:
+      # ── Auth ─────────────────────────────────────────────
+      - name: Generate GitHub App token
+        id: generate_token
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.APP_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          owner: ${{ env.ORG }}
+
+      # ── Debounce ─────────────────────────────────────────
+      # When triggered by a deployment, wait 15 minutes for all services
+      # to finish deploying. If another deploy triggers this workflow
+      # during the wait, this run is cancelled (concurrency group above).
+      - name: Wait for deployments to settle
+        if: >-
+          github.event_name == 'repository_dispatch' ||
+          (github.event_name == 'workflow_dispatch' && inputs.skip_delay != true)
+        run: |
+          echo "Waiting 15 minutes for deployments to settle..."
+          echo "(If another deploy triggers this workflow, this run will be cancelled.)"
+          sleep 900
+          echo "Wait complete."
+
+      # ── AWS ──────────────────────────────────────────────
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          role-session-name: release-notes-gen
+          aws-region: ${{ env.REGION }}
+
+      # ── Load previous release ────────────────────────────
+      - name: Download existing release notes from S3
+        id: existing
+        run: |
+          if aws s3 cp "s3://${S3_BUCKET}/${S3_KEY}" existing-release-notes.json 2>/dev/null; then
+            echo "found=true" >> "$GITHUB_OUTPUT"
+            LAST_DATE=$(jq -r '.releases[0].date // empty' existing-release-notes.json)
+            echo "last_date=${LAST_DATE}" >> "$GITHUB_OUTPUT"
+            echo "Found existing release notes. Last release: ${LAST_DATE}"
+          else
+            echo "found=false" >> "$GITHUB_OUTPUT"
+            echo "No existing release notes found — will collect recent PRs."
+          fi
+
+      # ── Date range ───────────────────────────────────────
+      - name: Determine collection window
+        id: daterange
+        run: |
+          # Priority: manual override > last release date > fallback 14 days
+          if [[ -n "${{ inputs.since_date }}" ]]; then
+            SINCE="${{ inputs.since_date }}T00:00:00Z"
+            echo "Using manual override date"
+          elif [[ "${{ steps.existing.outputs.found }}" == "true" && -n "${{ steps.existing.outputs.last_date }}" ]]; then
+            SINCE="${{ steps.existing.outputs.last_date }}T00:00:00Z"
+            echo "Using last release date"
+          else
+            SINCE=$(date -u -d '14 days ago' +%Y-%m-%dT%H:%M:%SZ)
+            echo "No previous release found, defaulting to last 14 days"
+          fi
+          echo "since=${SINCE}" >> "$GITHUB_OUTPUT"
+          echo "Collecting PRs merged since: ${SINCE}"
+
+      # ── Collect PRs ──────────────────────────────────────
+      - name: Collect merged PRs from all app repos
+        id: collect
+        env:
+          GH_TOKEN: ${{ steps.generate_token.outputs.token }}
+        run: |
+          set -euo pipefail
+          SINCE="${{ steps.daterange.outputs.since }}"
+          BASE="${{ env.PR_BASE_BRANCH }}"
+          TOTAL=0
+
+          echo '[]' > raw-notes.json
+
+          for REPO in $APP_REPOS; do
+            echo ""
+            echo "--- Scanning ${ORG}/${REPO} ---"
+
+            # Find the latest production release (merge to main) for this repo.
+            # This gives us an upper bound — we only want PRs that are actually
+            # deployed, not ones sitting in the feature branch waiting for release.
+            LATEST_MAIN=$(gh api \
+              "repos/${ORG}/${REPO}/pulls?state=closed&base=main&sort=updated&direction=desc&per_page=1" 2>/dev/null || echo "[]")
+            UNTIL=$(echo "$LATEST_MAIN" | jq -r '.[0].merged_at // empty')
+
+            if [[ -n "$UNTIL" ]]; then
+              echo "  Latest production merge: ${UNTIL}"
+            else
+              echo "  No production merge found — using current time as upper bound"
+              UNTIL=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+            fi
+
+            # Fetch closed PRs targeting the feature branch (e.g. development).
+            # Feature PRs merge to development (not main), so this is where the
+            # actual release notes live.
+            PRS=$(gh api \
+              "repos/${ORG}/${REPO}/pulls?state=closed&base=${BASE}&sort=updated&direction=desc&per_page=100" 2>/dev/null || echo "[]")
+
+            # Filter to merged PRs within our date window (SINCE <= merged_at <= UNTIL)
+            MERGED=$(echo "$PRS" | jq -c --arg since "$SINCE" --arg until "$UNTIL" \
+              '[.[] | select(.merged_at != null and .merged_at >= $since and .merged_at <= $until)]')
+
+            COUNT=$(echo "$MERGED" | jq 'length')
+            echo "  Found ${COUNT} merged PR(s) since ${SINCE}"
+
+            if [[ "$COUNT" -eq 0 ]]; then
+              continue
+            fi
+
+            echo "$MERGED" | jq -c '.[]' > /tmp/pr_batch.jsonl
+
+            while IFS= read -r PR; do
+              PR_NUM=$(echo "$PR" | jq -r '.number')
+              PR_TITLE=$(echo "$PR" | jq -r '.title')
+              PR_AUTHOR=$(echo "$PR" | jq -r '.user.login')
+              PR_MERGED=$(echo "$PR" | jq -r '.merged_at')
+              PR_URL=$(echo "$PR" | jq -r '.html_url')
+              BODY=$(echo "$PR" | jq -r '.body // ""')
+
+              # ── Parse Change Type checkboxes ──
+              IS_FEATURE=false
+              IS_BUGFIX=false
+              IS_IMPROVEMENT=false
+              IS_INTERNAL=false
+
+              echo "$BODY" | grep -qi '\[x\].*New Feature'   && IS_FEATURE=true      || true
+              echo "$BODY" | grep -qi '\[x\].*Bug Fix'       && IS_BUGFIX=true       || true
+              echo "$BODY" | grep -qi '\[x\].*Improvement'   && IS_IMPROVEMENT=true   || true
+              echo "$BODY" | grep -qi '\[x\].*Internal'      && IS_INTERNAL=true      || true
+
+              # Skip PRs marked as Internal — not customer-facing
+              if [[ "$IS_INTERNAL" == "true" ]]; then
+                echo "  SKIP #${PR_NUM} (${PR_TITLE}) — marked as Internal"
+                continue
+              fi
+
+              # ── Extract Release Note text ──
+              # Grab lines between "## Release Note" and the next "##" header,
+              # strip HTML comments and blank lines, take first real line.
+              RELEASE_NOTE=$(echo "$BODY" \
+                | sed -n '/^## Release Note/,/^## /{/^## /d;p}' \
+                | grep -v '^\s*<!--' \
+                | grep -v '^\s*$' \
+                | head -1 \
+                | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' \
+              ) || true
+
+              if [[ -z "$RELEASE_NOTE" ]]; then
+                echo "  SKIP #${PR_NUM} (${PR_TITLE}) — no release note"
+                continue
+              fi
+
+              # Clean up common developer prefixes (conventional commits)
+              RELEASE_NOTE=$(echo "$RELEASE_NOTE" \
+                | sed 's/^- *//' \
+                | sed 's/^fix: *//i' \
+                | sed 's/^feat: *//i' \
+                | sed 's/^feat([^)]*): *//i' \
+                | sed 's/^fix([^)]*): *//i' \
+                | sed 's/^chore: *//i' \
+                | sed 's/^refactor: *//i' \
+              )
+
+              echo "  OK   #${PR_NUM}: ${RELEASE_NOTE}"
+
+              # Determine category
+              CATEGORY="improvement"
+              [[ "$IS_FEATURE" == "true" ]]     && CATEGORY="feature"
+              [[ "$IS_BUGFIX" == "true" ]]       && CATEGORY="bugfix"
+              [[ "$IS_IMPROVEMENT" == "true" ]]  && CATEGORY="improvement"
+
+              jq --arg repo "$REPO" \
+                 --arg pr_num "$PR_NUM" \
+                 --arg title "$PR_TITLE" \
+                 --arg author "$PR_AUTHOR" \
+                 --arg merged "$PR_MERGED" \
+                 --arg url "$PR_URL" \
+                 --arg note "$RELEASE_NOTE" \
+                 --arg cat "$CATEGORY" \
+                 '. += [{
+                    repo: $repo,
+                    pr_number: ($pr_num | tonumber),
+                    title: $title,
+                    author: $author,
+                    merged_at: $merged,
+                    url: $url,
+                    release_note: $note,
+                    category: $cat
+                  }]' raw-notes.json > raw-notes.tmp && mv raw-notes.tmp raw-notes.json
+            done < /tmp/pr_batch.jsonl
+          done
+
+          TOTAL=$(jq 'length' raw-notes.json)
+          echo "total=${TOTAL}" >> "$GITHUB_OUTPUT"
+          echo ""
+          echo "======================================"
+          echo "Total release notes collected: ${TOTAL}"
+          echo "======================================"
+
+      # ── Early exit if nothing to do ──────────────────────
+      - name: Check for notes
+        id: check
+        run: |
+          TOTAL=$(jq 'length' raw-notes.json)
+          if [[ "$TOTAL" -eq 0 ]]; then
+            echo "empty=true" >> "$GITHUB_OUTPUT"
+            echo "No new release notes to publish."
+            echo "Possible reasons:"
+            echo "  - No PRs had release notes filled in"
+            echo "  - No PRs merged since last release"
+          else
+            echo "empty=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      # ── Categorise ───────────────────────────────────────
+      - name: Categorise release notes
+        if: steps.check.outputs.empty != 'true'
+        run: |
+          TODAY=$(date -u +%Y-%m-%d)
+          VERSION=$(date -u +%Y.%m.%d)
+
+          # Build categories and deduplicate exact-match items within each.
+          # Multiple repos often produce identical release notes (e.g. "bump version")
+          # and unique removes them before they reach the AI polish step.
+          jq -n --arg date "$TODAY" --arg version "$VERSION" --slurpfile notes raw-notes.json '{
+            version: $version,
+            date: $date,
+            categories: [
+              {
+                icon: "\ud83d\ude80",
+                title: "New Features",
+                items: ([$notes[0][] | select(.category == "feature") | .release_note] | unique)
+              },
+              {
+                icon: "\ud83d\udc1b",
+                title: "Bug Fixes",
+                items: ([$notes[0][] | select(.category == "bugfix") | .release_note] | unique)
+              },
+              {
+                icon: "\ud83d\udd27",
+                title: "Improvements",
+                items: ([$notes[0][] | select(.category == "improvement") | .release_note] | unique)
+              }
+            ] | [.[] | select(.items | length > 0)]
+          }' > categorized-notes.json
+
+          BEFORE=$(jq '[.categories[].items | length] | add' categorized-notes.json)
+          echo "After dedup: ${BEFORE} unique items"
+
+          echo "Categorised:"
+          jq '.' categorized-notes.json
+
+      # ── AI polish (optional) ─────────────────────────────
+      - name: Polish with Claude AI
+        if: steps.check.outputs.empty != 'true'
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          if [[ -z "${ANTHROPIC_API_KEY:-}" ]]; then
+            echo "WARN: No ANTHROPIC_API_KEY configured — using raw notes."
+            cp categorized-notes.json polished-notes.json
+            exit 0
+          fi
+
+          RAW=$(cat categorized-notes.json)
+
+          SYSTEM_PROMPT='You are a technical writer creating customer-facing release notes for a SaaS platform. Return ONLY valid JSON — no markdown fences, no explanations, no text outside the JSON object.'
+
+          USER_PROMPT="Transform these raw developer release notes into polished, customer-facing release notes.
+
+          YOUR TASKS:
+          1. DEDUPLICATE — if two or more items describe the same change (even with different wording), keep ONLY the single best version.
+          2. CONSOLIDATE related items — multiple items about the same feature area should become ONE bullet point. For example, 5 separate \"access control\" fixes become \"Fixed several issues with user access and permissions.\"
+          3. REWRITE each item in clear, friendly language from the user's perspective.
+          4. DROP items that are purely internal (CI/CD changes, unit tests, refactors, version bumps, code cleanup) — users do not care about these.
+          5. Keep the three categories (New Features, Bug Fixes, Improvements) but it is fine if consolidation changes the item count.
+
+          WRITING RULES:
+          - One concise sentence per item
+          - Write from the user's perspective: \"You can now...\" or \"Fixed an issue where...\"
+          - No technical jargon — write for non-technical end users
+          - Capitalise the first letter of each item
+          - Aim for 5-12 total items across all categories (consolidate aggressively if there are many raw items)
+
+          OUTPUT FORMAT:
+          Return ONLY a valid JSON object with this exact structure (same as the input but with polished/consolidated items):
+          {
+            \"version\": \"...\",
+            \"date\": \"...\",
+            \"categories\": [
+              { \"icon\": \"...\", \"title\": \"...\", \"items\": [\"...\"] }
+            ]
+          }
+          Omit any category that ends up with zero items after consolidation.
+
+          STYLE EXAMPLES:
+          - \"Your Dashboard is now the default landing page when you sign in.\"
+          - \"Fixed an issue where non-subscribers could access premium content without paying.\"
+          - \"Improved page load times across the platform with a new caching layer.\"
+
+          RAW NOTES:
+          ${RAW}"
+
+          PAYLOAD=$(jq -n \
+            --arg system "$SYSTEM_PROMPT" \
+            --arg user "$USER_PROMPT" \
+            '{
+              model: "claude-sonnet-4-6",
+              max_tokens: 4096,
+              system: $system,
+              messages: [{ role: "user", content: $user }]
+            }')
+
+          HTTP_CODE=$(curl -s -o response.json -w "%{http_code}" \
+            https://api.anthropic.com/v1/messages \
+            -H "Content-Type: application/json" \
+            -H "x-api-key: ${ANTHROPIC_API_KEY}" \
+            -H "anthropic-version: 2023-06-01" \
+            -d "$PAYLOAD")
+
+          if [[ "$HTTP_CODE" != "200" ]]; then
+            echo "WARN: Claude API returned HTTP ${HTTP_CODE} — using raw notes."
+            cat response.json
+            cp categorized-notes.json polished-notes.json
+            exit 0
+          fi
+
+          RESPONSE_TEXT=$(jq -r '.content[0].text // empty' response.json)
+
+          if [[ -z "$RESPONSE_TEXT" ]]; then
+            echo "WARN: Empty response from Claude — using raw notes."
+            cp categorized-notes.json polished-notes.json
+            exit 0
+          fi
+
+          # Strip markdown fences if Claude included them despite instructions
+          POLISHED=$(echo "$RESPONSE_TEXT" | sed '/^```/d')
+
+          if echo "$POLISHED" | jq . > /dev/null 2>&1; then
+            echo "$POLISHED" > polished-notes.json
+            echo "AI polish succeeded."
+
+            # Sanity check: must have version, date, and at least one category
+            HAS_VERSION=$(jq -r '.version // empty' polished-notes.json)
+            HAS_CATEGORIES=$(jq '.categories | length' polished-notes.json)
+            if [[ -z "$HAS_VERSION" || "$HAS_CATEGORIES" -eq 0 ]]; then
+              echo "WARN: Claude returned valid JSON but missing required fields — using raw notes."
+              cp categorized-notes.json polished-notes.json
+            else
+              TOTAL_ITEMS=$(jq '[.categories[].items | length] | add' polished-notes.json)
+              echo "Polished release: ${HAS_VERSION} with ${TOTAL_ITEMS} items across ${HAS_CATEGORIES} categories"
+              jq '.' polished-notes.json
+            fi
+          else
+            echo "WARN: Claude returned invalid JSON — using raw notes."
+            echo "Response: ${POLISHED:0:500}"
+            cp categorized-notes.json polished-notes.json
+          fi
+
+      # ── Assemble final JSON ──────────────────────────────
+      - name: Build release-notes.json
+        if: steps.check.outputs.empty != 'true'
+        run: |
+          NEW_RELEASE=$(cat polished-notes.json)
+          NEW_VERSION=$(jq -r '.version' polished-notes.json)
+
+          if [[ "${{ steps.existing.outputs.found }}" == "true" ]]; then
+            EXISTING_VERSION=$(jq -r '.releases[0].version // empty' existing-release-notes.json)
+
+            if [[ "$EXISTING_VERSION" == "$NEW_VERSION" ]]; then
+              # Same-day deploy — replace the latest entry instead of duplicating
+              echo "Same-day release ($NEW_VERSION) — replacing existing entry."
+              jq --argjson release "$NEW_RELEASE" \
+                '.releases[0] = $release' \
+                existing-release-notes.json > release-notes.json
+            else
+              # New day — prepend to history
+              jq --argjson release "$NEW_RELEASE" \
+                '.releases = [$release] + .releases' \
+                existing-release-notes.json > release-notes.json
+            fi
+          else
+            # First ever release
+            jq -n --argjson release "$NEW_RELEASE" \
+              '{ releases: [$release] }' > release-notes.json
+          fi
+
+          echo "Final release-notes.json:"
+          jq '.releases[0]' release-notes.json
+          echo ""
+          TOTAL_RELEASES=$(jq '.releases | length' release-notes.json)
+          echo "Total releases in history: ${TOTAL_RELEASES}"
+
+      # ── Upload to S3 ─────────────────────────────────────
+      - name: Upload to S3
+        if: steps.check.outputs.empty != 'true'
+        run: |
+          aws s3 cp release-notes.json "s3://${S3_BUCKET}/${S3_KEY}" \
+            --content-type "application/json" \
+            --cache-control "max-age=60"
+
+          echo "Release notes published: s3://${S3_BUCKET}/${S3_KEY}"
+
+      # ── Notify (optional) ───────────────────────────────
+      - name: Trigger platform update notifications
+        if: steps.check.outputs.empty != 'true'
+        env:
+          CHANGELOG_SERVICE_TOKEN: ${{ secrets.CHANGELOG_SERVICE_TOKEN }}
+          BACKEND_URL: ${{ vars.BACKEND_URL }}
+        run: |
+          VERSION=$(jq -r '.releases[0].version' release-notes.json)
+
+          if [[ -z "${CHANGELOG_SERVICE_TOKEN:-}" || -z "${BACKEND_URL:-}" ]]; then
+            echo "WARN: CHANGELOG_SERVICE_TOKEN or BACKEND_URL not configured — skipping notifications."
+            exit 0
+          fi
+
+          HTTP_CODE=$(curl -s -o notify-response.json -w "%{http_code}" \
+            -X POST "${BACKEND_URL}/api/v1/changelog/publish" \
+            -H "Content-Type: application/json" \
+            -H "x-service-token: ${CHANGELOG_SERVICE_TOKEN}" \
+            -d "{\"version\": \"${VERSION}\"}")
+
+          if [[ "$HTTP_CODE" == "200" ]]; then
+            NOTIFIED=$(jq -r '.notifiedCount' notify-response.json)
+            echo "Notified ${NOTIFIED} users about release ${VERSION}"
+          else
+            echo "WARN: Publish endpoint returned HTTP ${HTTP_CODE}"
+            cat notify-response.json
+            echo "Release notes were uploaded to S3 but user notifications failed."
+          fi
